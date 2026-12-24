@@ -53,18 +53,43 @@
 
 ---
 
-## 快速安装（推荐：开机自动启动）
+## 安装教程
 
-### 1. 下载并解压
+提供两种安装方式，推荐直接使用 **教程一** 让 ChatGPT 桌面版自动帮你装好，也可以按 **教程二** 在终端手动安装。
 
-点击本仓库中的 **`chatgpt-auto-continue-v1.0.0.zip`** 直接下载（或 `git clone` 本仓库），解压后在「终端（Terminal）」进入项目目录：
+---
+
+### 教程一（推荐 · 最省事）：发链接给 ChatGPT 让它帮你装
+
+直接把下面这段话复制发给你的 **ChatGPT / Codex 桌面版**（开启 Full access 权限即可）：
+
+```text
+请帮我安装这个仓库里的 macOS ChatGPT 5 小时限额自动继续工具：
+https://github.com/1772470169yang/chatgpt-auto-continue
+
+步骤要求：
+1. 下载或 git clone 到本机合适目录（例如 ~/chatgpt-auto-continue），赋予脚本执行权限；
+2. 运行 ./scripts/install_launchagent.sh 构建签名 /Applications/ChatGPTAutoContinue.app 并安装开机自启 LaunchAgent（默认恢复后自动发送 "Continue"，如我需要中文可改为 "继续"）；
+3. 帮我直接打开 macOS「系统设置 → 隐私与安全性 → 辅助功能」页面，告诉我如何勾选 ChatGPTAutoContinue；
+4. 等我勾选好并回复你后，执行 launchctl kickstart -k "gui/$(id -u)/com.local.chatgpt-auto-continue" 重启服务，并检查 ~/.chatgpt-auto-continue/watcher.log 确认 axTrusted=True 以及运行 ./bin/chatgpt-auto-continue send-now --dry-run 验证正常。
+```
+
+按 ChatGPT 的提示在「**系统设置 → 隐私与安全性 → 辅助功能**」勾选一次 **`ChatGPTAutoContinue`** 即可完成全部配置。
+
+---
+
+### 教程二：手动在终端安装（开机自动启动）
+
+#### 1. 下载并解压
+
+点击本仓库中的 **`chatgpt-auto-continue-v1.0.0.zip`** 直接下载（或 `git clone https://github.com/1772470169yang/chatgpt-auto-continue.git`），解压后在「终端（Terminal）」进入项目目录：
 
 ```bash
 cd chatgpt-auto-continue
 chmod +x bin/chatgpt-auto-continue scripts/*.sh src/chatgpt_auto_continue.py
 ```
 
-### 2. 一键构建并安装系统级自启服务
+#### 2. 一键构建并安装系统级自启服务
 
 ```bash
 # 默认在 5 小时额度恢复后自动发送 "Continue"
@@ -78,7 +103,7 @@ chmod +x bin/chatgpt-auto-continue scripts/*.sh src/chatgpt_auto_continue.py
 1. 编译并本地签名轻量无图标应用 `/Applications/ChatGPTAutoContinue.app`
 2. 写入并启动开机自启服务 `~/Library/LaunchAgents/com.local.chatgpt-auto-continue.plist`
 
-### 3. 授予一次「辅助功能」权限（必做）
+#### 3. 授予一次「辅助功能」权限（必做）
 
 因为后台服务需要向 ChatGPT 桌面版窗口自动填入并点击发送，请打开：
 
