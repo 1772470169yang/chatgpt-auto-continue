@@ -199,7 +199,9 @@ func scanChatGPTUI(_ app: NSRunningApplication) -> ScanBundle {
             var score = 0
             if isPM { score += 100 }
             let combined = (title + " " + desc).lowercased()
-            if combined.contains("codex") || combined.contains("chatgpt") || combined.contains("message") || combined.contains("消息") {
+            if combined.contains("codex") || combined.contains("chatgpt") ||
+               combined.contains("do anything") || combined.contains("ask anything") ||
+               combined.contains("message") || combined.contains("消息") {
                 score += 50
             }
             if enabled { score += 20 }

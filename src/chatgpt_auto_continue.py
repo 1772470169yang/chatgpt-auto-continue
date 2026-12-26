@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """
-ChatGPT / Codex Desktop (com.openai.codex) 5-Hour Usage Limit Auto-Continue Watcher.
+ChatGPT / Codex Desktop (com.openai.codex) Usage Limit Auto-Continue Watcher.
 
-Adapted for ChatGPT.app / Codex Desktop (e.g. 26.1218.x, codex-cli 0.180.x):
-- Detects 5-hour usage limit events ("You've hit your usage limit" / usage_limit_exceeded)
-  via official session transcripts, state_5.sqlite, ChatGPT.app UI inspection, and
-  live `account/rateLimits/read` JSON-RPC via `codex app-server --stdio`.
-- Waits until the 5-hour window actually recovers (`ordinaryUsageAllowed == true` and
-  `primary.usedPercent < 100`), then automatically sends "Continue" into the affected
-  ChatGPT Desktop thread (via deep-link + ProseMirror UI helper, or CLI fallback if
-  unlocked/not running in Desktop), and verifies in the transcript that a new turn started.
+Adapted for ChatGPT.app / Codex Desktop (tested on 26.1218.42203 & 26.1218.51550,
+codex-cli 0.180.0-alpha.5 / 0.180.0-alpha.5.1):
+- Detects usage limit stops ("You've hit your usage limit" / usage_limit_exceeded)
+  across BOTH 5-hour and weekly limits (including automation/heartbeat threads whose
+  first turn hits a limit with `limit_id: "premium"` and no prior `codex` token_count).
+- Tracks un-resumed limited threads for up to 7 days (`lookback_hours=168`) so
+  multi-day weekly pauses or sleep/wake periods are never silently dropped.
+- Queries live `account/rateLimits/read` JSON-RPC via `codex app-server --stdio` and
+  detects recovery from 5-hour reset, weekly reset, added credits, or account switch.
+- Resumes all affected threads sequentially via deep-link (`codex://threads/<id>`)
+  + native Swift ProseMirror UI helper (avoiding Desktop `thread-store conflict`),
+  falling back to `codex exec resume` when Desktop is closed and unlocked, then
+  verifies in each thread's transcript that a new turn actually started.
 """
 
 from __future__ import annotations
@@ -61,6 +66,17 @@ USAGE_LIMIT_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Matches e.g. "try again at Dec 27th, 2026 8:04 AM."
+TRY_AGAIN_DATE_RE = re.compile(
+    r"try\s+again\s+at\s+([A-Za-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\s+(\d{1,2}:\d{2}\s*[AP]M)",
+    re.IGNORECASE,
+)
+# Matches e.g. "try again at 10:49 PM."
+TRY_AGAIN_TIME_RE = re.compile(
+    r"try\s+again\s+at\s+(\d{1,2}:\d{2}\s*[AP]M)",
+    re.IGNORECASE,
+)
+
 
 def now_ts() -> float:
     return time.time()
@@ -82,6 +98,37 @@ def parse_iso_ts(iso_str: Optional[str]) -> Optional[float]:
         return datetime.datetime.fromisoformat(s).timestamp()
     except Exception:
         return None
+
+
+def parse_try_again_from_error(msg: str, ref_ts: Optional[float] = None) -> Optional[int]:
+    """Best-effort parse of 'try again at ...' in local timezone when token_count lacked resets_at."""
+    if not msg:
+        return None
+    local_tz = datetime.datetime.now().astimezone().tzinfo
+    m_full = TRY_AGAIN_DATE_RE.search(msg)
+    if m_full:
+        mon, day, year, hm_ampm = m_full.groups()
+        hm_norm = re.sub(r"\s+", " ", hm_ampm.strip().upper())
+        norm = f"{mon[:3]} {int(day)} {year} {hm_norm}"
+        try:
+            dt = datetime.datetime.strptime(norm, "%b %d %Y %I:%M %p").replace(tzinfo=local_tz)
+            return int(dt.timestamp())
+        except Exception:
+            pass
+
+    m_time = TRY_AGAIN_TIME_RE.search(msg)
+    if m_time:
+        hm_ampm = re.sub(r"\s+", " ", m_time.group(1).strip().upper())
+        try:
+            base = datetime.datetime.fromtimestamp(ref_ts or now_ts(), tz=local_tz)
+            t = datetime.datetime.strptime(hm_ampm, "%I:%M %p").time()
+            cand = base.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
+            if cand.timestamp() < (ref_ts or now_ts()) - 300:
+                cand += datetime.timedelta(days=1)
+            return int(cand.timestamp())
+        except Exception:
+            pass
+    return None
 
 
 def log(msg: str, log_path: Optional[Path] = LOG_FILE) -> None:
@@ -125,6 +172,7 @@ class RateLimitSnapshot:
     secondary_resets_at: Optional[int] = None
     rate_limit_reached_type: Optional[str] = None
     plan_type: Optional[str] = None
+    has_credits: Optional[bool] = None
     error: Optional[str] = None
 
     @property
@@ -146,25 +194,72 @@ class RateLimitSnapshot:
             return False
         return (self.secondary_used_percent is not None and self.secondary_used_percent >= 100)
 
+    @property
+    def is_any_limited(self) -> bool:
+        if not self.ok:
+            return False
+        if self.ordinary_usage_allowed is False:
+            return True
+        if self.rate_limit_reached_type:
+            return True
+        return self.is_five_hour_limited or self.is_weekly_limited
+
+    @property
+    def active_resets_at(self) -> Optional[int]:
+        if self.is_weekly_limited and self.secondary_resets_at:
+            return self.secondary_resets_at
+        if self.is_five_hour_limited and self.primary_resets_at:
+            return self.primary_resets_at
+        return self.primary_resets_at or self.secondary_resets_at
+
     def is_five_hour_recovered(self, recorded_resets_at: Optional[int] = None) -> bool:
+        return self.is_recovered(
+            limit_kind="5h",
+            recorded_resets_at=recorded_resets_at,
+            confirmed_limited_once=True,
+        )
+
+    def is_recovered(
+        self,
+        limit_kind: str = "unknown",
+        limit_event_ts: Optional[float] = None,
+        recorded_resets_at: Optional[int] = None,
+        confirmed_limited_once: bool = False,
+    ) -> bool:
+        """
+        Return True when live RPC confirms usage is allowed again (5h reset, weekly reset,
+        credits added, or account switched), with a short anti-lag guard right after a limit hit.
+        """
         if not self.ok:
             return False
         if self.ordinary_usage_allowed is not True:
             return False
         if self.rate_limit_reached_type:
             return False
-        if self.primary_used_percent is None or self.primary_used_percent >= 100:
+        if self.primary_used_percent is not None and self.primary_used_percent >= 100:
             return False
-        if self.is_weekly_limited:
+        if self.secondary_used_percent is not None and self.secondary_used_percent >= 100:
             return False
-        # Extra guard against stale pre-reset read:
-        # Either wall-clock passed recorded_resets_at, OR resets_at rolled to a new window,
-        # OR usage dropped substantially (< 90%, e.g. reset to 0 or upgraded/added credits).
-        if recorded_resets_at:
+
+        # Guard against brief RPC staleness right after a transcript records a limit event
+        if limit_event_ts is not None and not confirmed_limited_once:
+            if recorded_resets_at and self.fetched_at >= recorded_resets_at:
+                return True
+            if (self.fetched_at - limit_event_ts) < 15.0:
+                return False
+
+        if limit_kind == "5h" and recorded_resets_at:
             window_rolled = (self.primary_resets_at is not None and self.primary_resets_at != recorded_resets_at)
-            time_passed = now_ts() >= recorded_resets_at
-            usage_dropped = self.primary_used_percent < 90
-            return window_rolled or time_passed or usage_dropped
+            time_passed = self.fetched_at >= recorded_resets_at
+            usage_dropped = (self.primary_used_percent is not None and self.primary_used_percent < 90)
+            return window_rolled or time_passed or usage_dropped or bool(self.has_credits)
+
+        if limit_kind == "weekly" and recorded_resets_at:
+            window_rolled = (self.secondary_resets_at is not None and self.secondary_resets_at != recorded_resets_at)
+            time_passed = self.fetched_at >= recorded_resets_at
+            usage_dropped = (self.secondary_used_percent is not None and self.secondary_used_percent < 90)
+            return window_rolled or time_passed or usage_dropped or bool(self.has_credits)
+
         return True
 
 
@@ -181,6 +276,9 @@ class LimitedThread:
     primary_window_mins: Optional[int]
     primary_resets_at: Optional[int]
     secondary_used_percent: Optional[float]
+    secondary_resets_at: Optional[int]
+    limit_kind: str  # "5h" | "weekly" | "unknown"
+    effective_resets_at: Optional[int]
     is_five_hour_limit: bool
     has_active_desktop_lock: bool
 
@@ -259,7 +357,7 @@ def read_rate_limits_rpc(timeout_sec: float = 12.0, codex_bin: Optional[Path] = 
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "clientInfo": {"name": "chatgpt-auto-continue", "version": "1.0.0"},
+                    "clientInfo": {"name": "chatgpt-auto-continue", "version": "1.1.0"},
                     "capabilities": {},
                 },
             },
@@ -312,6 +410,7 @@ def read_rate_limits_rpc(timeout_sec: float = 12.0, codex_bin: Optional[Path] = 
         rl = rl_by_id.get("codex") or result.get("rateLimits") or {}
         primary = rl.get("primary") or {}
         secondary = rl.get("secondary") or {}
+        credits_obj = rl.get("credits") or {}
 
         return RateLimitSnapshot(
             ok=True,
@@ -326,6 +425,7 @@ def read_rate_limits_rpc(timeout_sec: float = 12.0, codex_bin: Optional[Path] = 
             secondary_resets_at=secondary.get("resetsAt"),
             rate_limit_reached_type=rl.get("rateLimitReachedType"),
             plan_type=rl.get("planType"),
+            has_credits=bool(credits_obj.get("hasCredits") or credits_obj.get("unlimited")),
         )
     except Exception as e:
         return RateLimitSnapshot(ok=False, fetched_at=now_ts(), error=str(e))
@@ -345,7 +445,7 @@ def read_rate_limits_rpc(timeout_sec: float = 12.0, codex_bin: Optional[Path] = 
 # Transcript & SQLite Inspection
 # ---------------------------------------------------------------------------
 
-def tail_jsonl_lines(path: Path, max_bytes: int = 512 * 1024) -> list[dict[str, Any]]:
+def tail_jsonl_lines(path: Path, max_bytes: int = 1024 * 1024) -> list[dict[str, Any]]:
     """Read tail of a rollout JSONL file safely and parse valid JSON lines."""
     if not path.is_file():
         return []
@@ -389,11 +489,13 @@ def analyze_transcript_for_limit(
     last_limit_ord: int = -1
     last_limit_msg: str = ""
 
-    # Track last known codex rate_limits from token_count events
+    # Track the most recent codex 5h/weekly token_count BEFORE the limit event
     primary_used: Optional[float] = None
     primary_window: Optional[int] = None
     primary_resets_at: Optional[int] = None
     secondary_used: Optional[float] = None
+    secondary_resets_at: Optional[int] = None
+    last_codex_rl_ts: Optional[float] = None
 
     for idx, ev in enumerate(events):
         etype = ev.get("type")
@@ -408,12 +510,17 @@ def analyze_transcript_for_limit(
                 if isinstance(rl, dict) and rl.get("limit_id") in (None, "codex"):
                     prim = rl.get("primary")
                     sec = rl.get("secondary")
+                    # Ignore unrelated monthly/non-5h limit records if window_minutes > 1440 and secondary is None
                     if isinstance(prim, dict):
-                        primary_used = prim.get("used_percent")
-                        primary_window = prim.get("window_minutes")
-                        primary_resets_at = prim.get("resets_at")
+                        w = prim.get("window_minutes")
+                        if w in (None, 300) or isinstance(sec, dict):
+                            primary_used = prim.get("used_percent")
+                            primary_window = w
+                            primary_resets_at = prim.get("resets_at")
+                            last_codex_rl_ts = parse_iso_ts(ev.get("timestamp"))
                     if isinstance(sec, dict):
                         secondary_used = sec.get("used_percent")
+                        secondary_resets_at = sec.get("resets_at")
 
             elif ptype == "task_complete":
                 err = payload.get("error")
@@ -430,14 +537,11 @@ def analyze_transcript_for_limit(
                         )
                         last_limit_msg = msg
                     else:
-                        # A later non-limit task_complete supersedes earlier limit
                         last_limit_idx = None
                 else:
-                    # A normal successful task_complete supersedes earlier limit
                     last_limit_idx = None
 
             elif ptype in ("user_message", "task_started"):
-                # A later user message or started turn means this thread was already continued
                 if last_limit_idx is not None and idx > last_limit_idx:
                     last_limit_idx = None
 
@@ -449,12 +553,32 @@ def analyze_transcript_for_limit(
     if last_limit_idx is None:
         return None
 
-    # Determine if this is specifically a 5-hour limit
-    is_5h = True
-    if secondary_used is not None and secondary_used >= 100 and (primary_used or 0) < 100:
-        is_5h = False
-    elif primary_window is not None and primary_window != 300:
-        is_5h = False
+    # Ignore stale token_count from days before this limit event (e.g. automation turn failing on first request)
+    rl_fresh = (last_codex_rl_ts is not None and abs(last_limit_ts - last_codex_rl_ts) <= 3600)
+    parsed_err_reset = parse_try_again_from_error(last_limit_msg, ref_ts=last_limit_ts)
+
+    # Classify limit_kind accurately ("5h" | "weekly" | "unknown")
+    limit_kind = "unknown"
+    effective_resets_at: Optional[int] = None
+
+    if rl_fresh and secondary_used is not None and secondary_used >= 100:
+        limit_kind = "weekly"
+        effective_resets_at = secondary_resets_at or parsed_err_reset
+    elif rl_fresh and primary_used is not None and primary_used >= 100 and primary_window in (None, 300):
+        limit_kind = "5h"
+        effective_resets_at = primary_resets_at or parsed_err_reset
+    elif parsed_err_reset is not None:
+        effective_resets_at = parsed_err_reset
+        # If the error message specifies a reset more than 6 hours out, it is a weekly/long-window limit
+        if (parsed_err_reset - last_limit_ts) > 6 * 3600:
+            limit_kind = "weekly"
+        else:
+            limit_kind = "5h"
+    elif rl_fresh and primary_window in (None, 300):
+        limit_kind = "5h"
+        effective_resets_at = primary_resets_at
+
+    is_5h = (limit_kind == "5h")
 
     return LimitedThread(
         thread_id=thread_id,
@@ -464,10 +588,13 @@ def analyze_transcript_for_limit(
         limit_event_ts=last_limit_ts,
         limit_event_ordinal=last_limit_ord,
         error_message=last_limit_msg,
-        primary_used_percent=primary_used,
-        primary_window_mins=primary_window,
-        primary_resets_at=primary_resets_at,
-        secondary_used_percent=secondary_used,
+        primary_used_percent=primary_used if rl_fresh else None,
+        primary_window_mins=primary_window if rl_fresh else None,
+        primary_resets_at=primary_resets_at if rl_fresh else None,
+        secondary_used_percent=secondary_used if rl_fresh else None,
+        secondary_resets_at=secondary_resets_at if rl_fresh else None,
+        limit_kind=limit_kind,
+        effective_resets_at=effective_resets_at,
         is_five_hour_limit=is_5h,
         has_active_desktop_lock=is_thread_locked(thread_id, codex_home),
     )
@@ -475,41 +602,48 @@ def analyze_transcript_for_limit(
 
 def find_limited_threads(
     codex_home: Path = CODEX_HOME,
-    lookback_hours: float = 24.0,
-    five_hour_only: bool = True,
+    lookback_hours: float = 168.0,
+    five_hour_only: bool = False,
 ) -> list[LimitedThread]:
-    """Scan recent threads from state_5.sqlite (and fallback session dir) for un-resumed limit stops."""
+    """Scan recent unarchived threads (default 7 days) for un-resumed usage_limit_exceeded stops."""
     cutoff = now_ts() - lookback_hours * 3600
-    candidates: dict[str, tuple[str, str, Path]] = {}  # thread_id -> (title, cwd, rollout_path)
+    candidates: dict[str, tuple[str, str, Path]] = {}  # thread_id -> (display_name, cwd, rollout_path)
 
     state_db = codex_home / "state_5.sqlite"
     if state_db.is_file():
-        try:
-            con = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=3)
-            cur = con.cursor()
-            rows = cur.execute(
-                "SELECT id, title, cwd, rollout_path, updated_at FROM threads "
-                "WHERE archived = 0 AND updated_at >= ? ORDER BY updated_at DESC LIMIT 30",
-                (int(cutoff),),
-            ).fetchall()
-            con.close()
-            for tid, title, cwd, rpath, _upd in rows:
-                if tid and rpath:
-                    candidates[str(tid)] = (str(title or ""), str(cwd or ""), Path(rpath))
-        except Exception:
-            pass
+        for attempt in range(3):
+            try:
+                con = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=3)
+                cur = con.cursor()
+                rows = cur.execute(
+                    "SELECT id, COALESCE(NULLIF(name, ''), title), cwd, rollout_path, updated_at "
+                    "FROM threads WHERE archived = 0 AND updated_at >= ? "
+                    "ORDER BY updated_at DESC LIMIT 60",
+                    (int(cutoff),),
+                ).fetchall()
+                con.close()
+                for tid, display_name, cwd, rpath, _upd in rows:
+                    if tid and rpath:
+                        candidates[str(tid)] = (str(display_name or ""), str(cwd or ""), Path(rpath))
+                break
+            except Exception:
+                if attempt < 2:
+                    time.sleep(0.3)
 
-    # Also include any thread currently locked in thread-writer-locks
+    # Also include any thread currently locked in thread-writer-locks (picking newest rotated rollout)
     locks_dir = codex_home / "thread-writer-locks"
     if locks_dir.is_dir():
         for lf in locks_dir.glob("*.lock"):
             tid = lf.stem
             if tid.startswith(".") or tid in candidates:
                 continue
-            # Try to find its rollout file in recent sessions
-            for rp in (codex_home / "sessions").rglob(f"*{tid}*.jsonl"):
-                candidates[tid] = (tid, "", rp)
-                break
+            matches = sorted(
+                (codex_home / "sessions").rglob(f"*{tid}*.jsonl"),
+                key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+                reverse=True,
+            )
+            if matches:
+                candidates[tid] = (tid, "", matches[0])
 
     results: list[LimitedThread] = []
     for tid, (title, cwd, rpath) in candidates.items():
@@ -522,7 +656,7 @@ def find_limited_threads(
             continue
         results.append(lt)
 
-    # Newest limit event first
+    # Most recent limit event first
     results.sort(key=lambda x: x.limit_event_ts, reverse=True)
     return results
 
@@ -609,7 +743,6 @@ def deliver_via_cli(thread_id: str, message: str, cwd: str = "", codex_bin: Opti
         return {"ok": False, "error": f"codex cli missing: {cli}"}
     cmd = [str(cli), "exec", "resume", thread_id, message]
     try:
-        # Spawn detached/non-blocking or wait briefly to make sure it didn't immediately fail with lock conflict
         p = subprocess.Popen(
             cmd,
             cwd=cwd if cwd and Path(cwd).is_dir() else None,
@@ -617,14 +750,12 @@ def deliver_via_cli(thread_id: str, message: str, cwd: str = "", codex_bin: Opti
             stderr=subprocess.PIPE,
             text=True,
         )
-        # Wait up to 4 seconds to catch immediate thread-store lock errors
         try:
             out, err = p.communicate(timeout=4)
             if p.returncode == 0:
                 return {"ok": True, "method": "codex-exec-resume", "stdout": out[:300]}
             return {"ok": False, "method": "codex-exec-resume", "error": (err or out).strip()[:400]}
         except subprocess.TimeoutExpired:
-            # Still running after 4s means it acquired the thread and started the turn!
             return {"ok": True, "method": "codex-exec-resume", "pid": p.pid}
     except Exception as e:
         return {"ok": False, "method": "codex-exec-resume", "error": str(e)}
@@ -667,7 +798,8 @@ class AutoContinueWatcher:
         self,
         message: str = "Continue",
         mode: str = "auto",
-        five_hour_only: bool = True,
+        five_hour_only: bool = False,
+        lookback_hours: float = 168.0,
         grace_seconds: float = 4.0,
         max_retries: int = 3,
         retry_delay: float = 15.0,
@@ -678,6 +810,7 @@ class AutoContinueWatcher:
         self.message = message
         self.mode = mode  # auto | ui | cli
         self.five_hour_only = five_hour_only
+        self.lookback_hours = lookback_hours
         self.grace_seconds = grace_seconds
         self.max_retries = max_retries
         self.retry_delay = retry_delay
@@ -686,18 +819,23 @@ class AutoContinueWatcher:
         self.log_path = log_path
         self.stop_requested = False
         self.notified_limits: set[str] = set()
+        self.confirmed_limited_keys: set[str] = set()
         self.last_rpc_at: float = 0.0
         self.last_rpc: Optional[RateLimitSnapshot] = None
 
     def _compute_rpc_interval(self, target_resets_at: Optional[int]) -> float:
         if not target_resets_at:
-            return 20.0
+            return 30.0
         remaining = target_resets_at - now_ts()
+        if remaining > 3600:
+            return 120.0
         if remaining > 300:
             return 60.0
         if remaining > 30:
             return 15.0
-        return 5.0
+        if remaining >= -120:
+            return 5.0
+        return 30.0
 
     def _send_and_verify(self, thread: LimitedThread, state: dict[str, Any]) -> bool:
         ekey = thread.event_key
@@ -712,9 +850,10 @@ class AutoContinueWatcher:
                 Path(thread.rollout_path), thread.thread_id, title=thread.title, cwd=thread.cwd
             )
             if latest is None:
-                log(f"Thread {thread.thread_id} already resumed manually; skipping send.", self.log_path)
+                log(f"Thread {thread.thread_id} ({thread.title[:40]}) already resumed manually; skipping send.", self.log_path)
                 state["completed"][ekey] = {
                     "threadId": thread.thread_id,
+                    "title": thread.title,
                     "resumedAt": now_ts(),
                     "method": "already-resumed",
                     "verified": True,
@@ -730,7 +869,7 @@ class AutoContinueWatcher:
             log(
                 f"Attempt {attempt_idx}/{self.max_retries}: sending {self.message!r} to "
                 f"thread={thread.thread_id} ({thread.title[:40]}) via {'UI' if use_ui else 'CLI'} "
-                f"(appRunning={app_running}, locked={locked})",
+                f"(kind={thread.limit_kind}, appRunning={app_running}, locked={locked})",
                 self.log_path,
             )
 
@@ -763,6 +902,7 @@ class AutoContinueWatcher:
                         "threadId": thread.thread_id,
                         "title": thread.title,
                         "message": self.message,
+                        "limitKind": thread.limit_kind,
                         "resumedAt": now_ts(),
                         "method": res.get("method"),
                         "verified": True,
@@ -771,12 +911,11 @@ class AutoContinueWatcher:
                     save_state(state, self.state_path)
                     send_macos_notification(
                         "ChatGPT Auto-Continue",
-                        "5小时额度已恢复",
+                        f"额度已恢复（{thread.title[:24]}）",
                         f"已自动发送 \"{self.message}\" 并确认会话继续运行。",
                     )
                     return True
             else:
-                # If UI failed and thread is NOT locked, allow CLI fallback in auto mode
                 if use_ui and self.mode == "auto" and not locked:
                     log("UI delivery failed and thread is unlocked; trying CLI fallback...", self.log_path)
                     cli_res = deliver_via_cli(thread.thread_id, self.message, cwd=thread.cwd)
@@ -793,6 +932,7 @@ class AutoContinueWatcher:
                                 "threadId": thread.thread_id,
                                 "title": thread.title,
                                 "message": self.message,
+                                "limitKind": thread.limit_kind,
                                 "resumedAt": now_ts(),
                                 "method": "codex-exec-resume-fallback",
                                 "verified": True,
@@ -808,7 +948,7 @@ class AutoContinueWatcher:
         log(f"ERROR: Failed to auto-continue thread {thread.thread_id} after {self.max_retries} attempts.", self.log_path)
         send_macos_notification(
             "ChatGPT Auto-Continue 失败",
-            "请检查 ChatGPT 窗口",
+            f"会话：{thread.title[:24]}",
             f"尝试 {self.max_retries} 次自动发送 \"{self.message}\" 未能确认恢复，请查看日志。",
         )
         return False
@@ -822,7 +962,10 @@ class AutoContinueWatcher:
             save_state(state, self.state_path)
             return {"status": "idle_chatgpt_not_running"}
 
-        limited = find_limited_threads(five_hour_only=self.five_hour_only)
+        limited = find_limited_threads(
+            lookback_hours=self.lookback_hours,
+            five_hour_only=self.five_hour_only,
+        )
         pending = [t for t in limited if t.event_key not in state["completed"]]
 
         if not pending:
@@ -830,25 +973,25 @@ class AutoContinueWatcher:
             save_state(state, self.state_path)
             return {"status": "watching_no_limited_threads", "appRunning": app_running}
 
-        # Pick the most recent limited thread (or process all pending once recovered)
-        earliest_reset = min(
-            (t.primary_resets_at for t in pending if t.primary_resets_at),
-            default=None,
-        )
+        # Pick effective reset target (preferring live RPC active reset if currently limited)
+        candidate_resets = [t.effective_resets_at for t in pending if t.effective_resets_at]
+        earliest_reset = min(candidate_resets, default=None)
+        if self.last_rpc and self.last_rpc.ok and self.last_rpc.is_any_limited and self.last_rpc.active_resets_at:
+            earliest_reset = self.last_rpc.active_resets_at
 
         for t in pending:
             if t.event_key not in self.notified_limits:
                 self.notified_limits.add(t.event_key)
                 log(
-                    f"Detected 5h usage limit on thread={t.thread_id} "
-                    f"(title={t.title[:45]!r}, resetAt={fmt_local_time(t.primary_resets_at)}, "
+                    f"Detected {t.limit_kind} usage limit on thread={t.thread_id} "
+                    f"(title={t.title[:45]!r}, resetAt={fmt_local_time(t.effective_resets_at)}, "
                     f"locked={t.has_active_desktop_lock})",
                     self.log_path,
                 )
                 send_macos_notification(
                     "ChatGPT Auto-Continue 已监测到限额",
-                    f"预计恢复时间：{fmt_local_time(t.primary_resets_at)}",
-                    f"额度恢复后将自动发送 \"{self.message}\"。",
+                    f"{t.title[:24]}（{t.limit_kind}）",
+                    f"预计恢复：{fmt_local_time(t.effective_resets_at)}，恢复后自动发送 \"{self.message}\"。",
                 )
 
         # Adaptive live RPC polling
@@ -857,11 +1000,15 @@ class AutoContinueWatcher:
             self.last_rpc = read_rate_limits_rpc()
             self.last_rpc_at = now_ts()
             if self.last_rpc.ok:
+                if self.last_rpc.is_any_limited:
+                    for t in pending:
+                        self.confirmed_limited_keys.add(t.event_key)
                 log(
                     f"RPC rateLimits: allowed={self.last_rpc.ordinary_usage_allowed} "
                     f"5h={self.last_rpc.primary_used_percent}% "
-                    f"resetAt={fmt_local_time(self.last_rpc.primary_resets_at)} "
-                    f"weekly={self.last_rpc.secondary_used_percent}%",
+                    f"5hReset={fmt_local_time(self.last_rpc.primary_resets_at)} "
+                    f"weekly={self.last_rpc.secondary_used_percent}% "
+                    f"weeklyReset={fmt_local_time(self.last_rpc.secondary_resets_at)}",
                     self.log_path,
                 )
             else:
@@ -872,16 +1019,33 @@ class AutoContinueWatcher:
             state["lastRateLimits"] = asdict(self.last_rpc)
         save_state(state, self.state_path)
 
-        if self.last_rpc and self.last_rpc.is_five_hour_recovered(recorded_resets_at=earliest_reset):
+        # Check which pending threads can now be resumed
+        ready_threads: list[LimitedThread] = []
+        if self.last_rpc and self.last_rpc.ok:
+            for t in pending:
+                if self.last_rpc.is_recovered(
+                    limit_kind=t.limit_kind,
+                    limit_event_ts=t.limit_event_ts,
+                    recorded_resets_at=t.effective_resets_at,
+                    confirmed_limited_once=(t.event_key in self.confirmed_limited_keys),
+                ):
+                    ready_threads.append(t)
+
+        if ready_threads:
             log(
-                f"5-hour limit RECOVERED! (allowed={self.last_rpc.ordinary_usage_allowed}, "
-                f"used={self.last_rpc.primary_used_percent}%). Waiting {self.grace_seconds}s settle time...",
+                f"Usage limit RECOVERED for {len(ready_threads)} thread(s)! "
+                f"(allowed={self.last_rpc.ordinary_usage_allowed}, "
+                f"5h={self.last_rpc.primary_used_percent}%, weekly={self.last_rpc.secondary_used_percent}%). "
+                f"Waiting {self.grace_seconds}s settle time...",
                 self.log_path,
             )
             time.sleep(self.grace_seconds)
 
             results = {}
-            for t in pending:
+            for idx_t, t in enumerate(ready_threads):
+                if idx_t > 0 and not self.stop_requested:
+                    # Brief pause between switching multiple threads in ChatGPT Desktop
+                    time.sleep(2.5)
                 results[t.thread_id] = self._send_and_verify(t, state)
             return {"status": "triggered", "results": results}
 
@@ -918,7 +1082,8 @@ class AutoContinueWatcher:
         ax_trusted = ui_check.get("axTrusted")
         log(
             f"ChatGPT Auto-Continue watcher started (pid={os.getpid()}, message={self.message!r}, "
-            f"mode={self.mode}, five_hour_only={self.five_hour_only}, helper={UI_HELPER_BIN}, axTrusted={ax_trusted})",
+            f"mode={self.mode}, five_hour_only={self.five_hour_only}, lookback_hours={self.lookback_hours}, "
+            f"helper={UI_HELPER_BIN}, axTrusted={ax_trusted})",
             self.log_path,
         )
         if ax_trusted is False:
@@ -936,7 +1101,6 @@ class AutoContinueWatcher:
                     log(f"Tick error: {e}", self.log_path)
                 if once:
                     break
-                # Sleep in 1s chunks for responsive shutdown
                 for _ in range(int(max(1, poll_interval))):
                     if self.stop_requested:
                         break
@@ -963,7 +1127,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
     app_running = is_chatgpt_app_running()
     ui = run_ui_inspect()
     rpc = read_rate_limits_rpc()
-    limited = find_limited_threads(five_hour_only=False)
+    limited = find_limited_threads(lookback_hours=168.0, five_hour_only=False)
     state = load_state()
 
     watcher_pid = None
@@ -986,6 +1150,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
             "secondaryResetsAtLocal": fmt_local_time(rpc.secondary_resets_at),
             "isFiveHourLimited": rpc.is_five_hour_limited,
             "isWeeklyLimited": rpc.is_weekly_limited,
+            "isAnyLimited": rpc.is_any_limited,
         },
         "uiInspect": ui,
         "limitedThreads": [
@@ -993,6 +1158,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
                 **asdict(t),
                 "limitEventLocal": fmt_local_time(t.limit_event_ts),
                 "primaryResetsAtLocal": fmt_local_time(t.primary_resets_at),
+                "secondaryResetsAtLocal": fmt_local_time(t.secondary_resets_at),
+                "effectiveResetsAtLocal": fmt_local_time(t.effective_resets_at),
                 "alreadyCompletedByWatcher": t.event_key in state.get("completed", {}),
             }
             for t in limited
@@ -1005,7 +1172,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="chatgpt-auto-continue",
-        description="Auto-continue ChatGPT/Codex Desktop threads when the 5-hour usage limit resets.",
+        description="Auto-continue ChatGPT/Codex Desktop threads when 5-hour or weekly usage limits recover.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1013,10 +1180,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     sub.add_parser("inspect-ui", help="Inspect ChatGPT.app UI via Accessibility helper")
     sub.add_parser("rate-limits", help="Query official codex app-server account/rateLimits/read")
 
-    p_watch = sub.add_parser("watch", help="Run the 5-hour usage limit watcher daemon")
+    p_watch = sub.add_parser("watch", help="Run the usage limit watcher daemon")
     p_watch.add_argument("--message", default="Continue", help='Message to send upon recovery (default: "Continue")')
     p_watch.add_argument("--mode", choices=["auto", "ui", "cli"], default="auto")
-    p_watch.add_argument("--all-limits", action="store_true", help="Also watch non-5h limits (default: 5h only)")
+    p_watch.add_argument("--all-limits", action="store_true", help="(Default) Watch both 5h and weekly limits")
+    p_watch.add_argument("--five-hour-only", action="store_true", help="Only watch 5-hour limits and ignore weekly limits")
+    p_watch.add_argument("--lookback-hours", type=float, default=168.0, help="Hours to look back for paused threads (default: 168 = 7 days)")
     p_watch.add_argument("--poll-interval", type=float, default=5.0)
     p_watch.add_argument("--grace-seconds", type=float, default=4.0)
     p_watch.add_argument("--once", action="store_true", help="Run a single watch tick and exit")
@@ -1037,13 +1206,24 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     if args.command == "rate-limits":
         rl = read_rate_limits_rpc()
-        print(json.dumps({**asdict(rl), "primaryResetsAtLocal": fmt_local_time(rl.primary_resets_at)}, indent=2, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    **asdict(rl),
+                    "primaryResetsAtLocal": fmt_local_time(rl.primary_resets_at),
+                    "secondaryResetsAtLocal": fmt_local_time(rl.secondary_resets_at),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
         return 0 if rl.ok else 1
     if args.command == "watch":
         w = AutoContinueWatcher(
             message=args.message,
             mode=args.mode,
-            five_hour_only=not args.all_limits,
+            five_hour_only=bool(args.five_hour_only and not args.all_limits),
+            lookback_hours=args.lookback_hours,
             grace_seconds=args.grace_seconds,
             only_when_chatgpt_running=not args.allow_when_closed,
         )
@@ -1052,7 +1232,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.command == "send-now":
         tid = args.thread_id
         if not tid:
-            limited = find_limited_threads(five_hour_only=False)
+            limited = find_limited_threads(lookback_hours=168.0, five_hour_only=False)
             if not limited:
                 print(json.dumps({"ok": False, "error": "no limited thread found; pass --thread-id"}, ensure_ascii=False))
                 return 1
