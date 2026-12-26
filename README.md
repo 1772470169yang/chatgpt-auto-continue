@@ -1,7 +1,7 @@
 # ChatGPT Auto-Continue (macOS)
 
-> Automatically sends `Continue` when the 5-hour usage limit resets on the **macOS ChatGPT / Codex Desktop app**.  
-> 适配 **macOS ChatGPT / Codex 桌面版** 的 **5 小时限额自动继续工具**，额度恢复后自动发送 `Continue` 并闭环确认会话续跑。
+> Automatically sends `Continue` when **5-hour or weekly usage limits** recover (reset, credits added, or account switched) on the **macOS ChatGPT / Codex Desktop app**.  
+> 适配 **macOS ChatGPT / Codex 桌面版** 的 **额度限额自动继续工具**，支持 **5 小时限额、周限额、定时自动化任务以及切号/加额度提前恢复**，恢复后自动发送 `Continue` 并闭环确认会话续跑。
 
 **Language / 语言**: [English](#english-guide) | [简体中文](#中文说明)
 
@@ -18,8 +18,8 @@ This release has been built and verified on real hardware against the following 
 
 | Component | Verified Version / Identifier |
 |---|---|
-| **ChatGPT Desktop App** (`/Applications/ChatGPT.app`) | **`26.1218.42203`** (Build `47485`, Bundle ID: `com.openai.codex`) |
-| **Bundled Codex CLI** (`CodexCLI.app`) | **`codex-cli 0.180.0-alpha.5`** |
+| **ChatGPT Desktop App** (`/Applications/ChatGPT.app`) | **`26.1218.51550`** (Build `48034`, also tested on `26.1218.42203`, Bundle ID: `com.openai.codex`) |
+| **Bundled Codex CLI** (`CodexCLI.app`) | **`codex-cli 0.180.0-alpha.5.1`** (also tested on `0.180.0-alpha.5`) |
 | **Desktop Framework** (`Codex Framework.framework`) | `159.0.8154.113` |
 | **Operating System** | macOS 26.7.3 (Apple Silicon `arm64`, compatible with macOS 14+) |
 
@@ -27,15 +27,15 @@ This release has been built and verified on real hardware against the following 
 > 1. **Bundle ID & Deep Link**: Whether `CFBundleIdentifier` is still `com.openai.codex` and thread deep links still use `codex://threads/<thread_id>`.
 > 2. **Bundled CLI & Live Rate-Limit RPC**: `/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex app-server --stdio` → JSON-RPC method `account/rateLimits/read` (`ordinaryUsageAllowed`, `rateLimits.primary.usedPercent`, `windowDurationMins == 300`, `resetsAt`).
 > 3. **Session Logs & SQLite Schema**: `~/.codex/state_5.sqlite` (`threads` table) and `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (`task_complete` with `error.codex_error_info == "usage_limit_exceeded"` and `token_count` events).
-> 4. **UI Accessibility Tree (`src/chatgpt_ui_helper.swift`)**: ProseMirror composer `AXTextArea` (`title/description: "Work with Codex"`, `AXDOMClassList: ProseMirror`) and `Send` `AXButton` (`size-token-button-composer`, excluding `Start voice chat` / `Stop`).
+> 4. **UI Accessibility Tree (`src/chatgpt_ui_helper.swift`)**: ProseMirror composer `AXTextArea` (`title/description: "Do anything"` or `"Work with Codex"`, `AXDOMClassList: ProseMirror`) and `Send` `AXButton` (`size-token-button-composer`, excluding `Start voice chat` / `Stop`).
 > 5. **Thread Writer Locks**: `~/.codex/thread-writer-locks/<thread_id>.lock` (ChatGPT Desktop holds an exclusive lock on open threads, which is why UI delivery is preferred over external CLI resume).
 
 ### Key Features
 
-- **Triple-Signal 5-Hour Limit Detection**:
-  - **Session Transcript Watcher**: Monitors `~/.codex/sessions/.../rollout-*.jsonl` and `~/.codex/state_5.sqlite` for `usage_limit_exceeded`, distinguishing the **5-hour limit (300 min)** from weekly limits and skipping any thread you already resumed manually.
-  - **Live Official Rate-Limit RPC**: Queries `account/rateLimits/read` via ChatGPT's bundled `codex app-server --stdio` (adaptively polling every 5s right before `resetsAt`).
-  - **Native Swift Accessibility Helper**: `ChatGPTAutoContinue.app` (`AXUIElement`) inspects the ProseMirror composer and Send button in ~150ms.
+- **Triple-Signal 5-Hour & Weekly Limit Detection**:
+  - **Session Transcript Watcher (7-Day Lookback)**: Monitors `~/.codex/sessions/.../rollout-*.jsonl` and `~/.codex/state_5.sqlite` for `usage_limit_exceeded` across **both 5-hour and weekly limits**, including scheduled automation/heartbeat threads that hit a limit on their first request, while skipping any thread you already resumed manually.
+  - **Live Official Rate-Limit RPC**: Queries `account/rateLimits/read` via ChatGPT's bundled `codex app-server --stdio` — automatically detecting 5-hour resets, weekly resets, added credits, and account switches.
+  - **Multi-Thread Sequential Resume**: If multiple conversations paused on the same limit, resumes each affected thread sequentially with transcript verification.
 - **Solves Desktop `thread-store conflict` Locks**:
   - External CLI tools (like `codex exec resume`) fail with `already has an active writer` while a thread is open in ChatGPT Desktop.
   - This tool opens the exact thread via `codex://threads/<thread_id>`, verifies `ChatGPT` is frontmost, **saves and restores your clipboard while pasting `Continue` via `Cmd+V`** (preventing IME/Pinyin interception), and clicks the enabled `Send` button.
@@ -117,8 +117,8 @@ tail -f ~/.chatgpt-auto-continue/watcher.log
 # Run watcher manually in foreground (without LaunchAgent)
 ./bin/chatgpt-auto-continue watch --message "Continue"
 
-# Watch all limits including weekly (default: 5-hour limit only)
-./bin/chatgpt-auto-continue watch --message "Continue" --all-limits
+# Watch only 5-hour limits (default watches both 5-hour and weekly limits)
+./bin/chatgpt-auto-continue watch --message "Continue" --five-hour-only
 ```
 
 ### Testing, Troubleshooting & Uninstall
@@ -151,8 +151,8 @@ rm -rf ~/.chatgpt-auto-continue
 
 | 组件 | 已实测版本 / 标识 |
 |---|---|
-| **ChatGPT 桌面版** (`/Applications/ChatGPT.app`) | **`26.1218.42203`**（Build `47485`，Bundle ID: `com.openai.codex`） |
-| **内置 Codex CLI** (`CodexCLI.app`) | **`codex-cli 0.180.0-alpha.5`** |
+| **ChatGPT 桌面版** (`/Applications/ChatGPT.app`) | **`26.1218.51550`**（Build `48034`，同时兼容 `26.1218.42203`，Bundle ID: `com.openai.codex`） |
+| **内置 Codex CLI** (`CodexCLI.app`) | **`codex-cli 0.180.0-alpha.5.1`**（兼容 `0.180.0-alpha.5`） |
 | **桌面框架** (`Codex Framework.framework`) | `159.0.8154.113` |
 | **操作系统** | macOS 26.7.3（Apple Silicon `arm64`，兼容 macOS 14+） |
 
@@ -160,15 +160,15 @@ rm -rf ~/.chatgpt-auto-continue
 > 1. **应用标识与深度链接**：`CFBundleIdentifier` 是否仍为 `com.openai.codex`，会话跳转链接是否仍为 `codex://threads/<thread_id>`。
 > 2. **内置 CLI 路径与实时额度 RPC**：`/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex app-server --stdio` 的 `account/rateLimits/read` 方法及返回字段（`ordinaryUsageAllowed`、`rateLimits.primary.usedPercent`、`windowDurationMins == 300`、`resetsAt`）。
 > 3. **会话日志与数据库结构**：`~/.codex/state_5.sqlite`（`threads` 表）与 `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` 中的 `task_complete`（`error.codex_error_info == "usage_limit_exceeded"`）及 `token_count` 事件格式。
-> 4. **前端 UI 无障碍节点（`src/chatgpt_ui_helper.swift`）**：输入框 `AXTextArea`（当前为 `ProseMirror`，`title/description: "Work with Codex"`）以及发送按钮 `AXButton`（当前 `title/description: "Send"` / `size-token-button-composer`，空输入框时会切换为 `Start voice chat`）。
+> 4. **前端 UI 无障碍节点（`src/chatgpt_ui_helper.swift`）**：输入框 `AXTextArea`（当前为 `ProseMirror`，`title/description: "Do anything"` 或 `"Work with Codex"`）以及发送按钮 `AXButton`（当前 `title/description: "Send"` / `size-token-button-composer`，空输入框时会切换为 `Start voice chat`）。
 > 5. **线程写锁机制**：`~/.codex/thread-writer-locks/<thread_id>.lock`（桌面端打开会话时会持有排他锁，故优先走桌面 UI 发送）。
 
 ### 核心特性
 
-- **三路精准检测 5 小时限额**：
-  - **官方会话日志**：监听 `~/.codex/sessions/.../rollout-*.jsonl` 与 `~/.codex/state_5.sqlite`，识别 `codex_error_info == "usage_limit_exceeded"`，自动区分 **5 小时限额（300 分钟）** 与周限额，且不会对已手动继续的会话重复发送。
-  - **官方实时额度 RPC**：调用随 `ChatGPT.app` 内置的 `codex app-server --stdio` 的 `account/rateLimits/read` 接口，实时获取 `ordinaryUsageAllowed`、`primary.usedPercent` 与精确重置时间戳（临近重置自动切换为每 5 秒轮询）。
-  - **原生 macOS 无障碍 UI 辅助（Swift）**：`ChatGPTAutoContinue.app`（基于 `AXUIElement`）在 ~150ms 内识别桌面端 ProseMirror 输入框与发送按钮。
+- **三路精准检测 5 小时 & 周限额**：
+  - **官方会话日志（7 天回溯）**：监听 `~/.codex/sessions/.../rollout-*.jsonl` 与 `~/.codex/state_5.sqlite`，同时覆盖 **5 小时限额与周限额**（含首轮即触发限额的定时自动化任务如每日检查群消息），且不会对已手动继续的会话重复发送。
+  - **官方实时额度 RPC**：调用随 `ChatGPT.app` 内置的 `codex app-server --stdio` 的 `account/rateLimits/read` 接口，自动识别 5 小时重置、周额度重置、加购额度及切换账号带来的额度恢复。
+  - **多会话顺序续跑**：若多个会话因同一限额暂停，额度恢复后会依次切回每个会话发送 `Continue` 并逐个闭环校验。
 - **彻底解决桌面端线程锁冲突（`thread-store conflict`）**：
   - ChatGPT 桌面版打开会话时会锁定 `~/.codex/thread-writer-locks/<thread_id>.lock`，外部 CLI（如 `codex exec resume`）无法直接接管。
   - 本工具优先通过官方深度链接 `codex://threads/<thread_id>` 定位原会话并激活窗口，**保存并恢复剪贴板后通过 `Cmd+V` 粘贴 `Continue`（避免中文输入法拦截英文按键）**，再点击启用的发送按钮。
@@ -250,8 +250,8 @@ tail -f ~/.chatgpt-auto-continue/watcher.log
 # 手动在前台运行监控（不使用 LaunchAgent 时）
 ./bin/chatgpt-auto-continue watch --message "Continue"
 
-# 同时监听周限额等所有限额（默认仅监听 5 小时限额）
-./bin/chatgpt-auto-continue watch --message "Continue" --all-limits
+# 如只需监听 5 小时限额（默认同时监听 5 小时与周限额）
+./bin/chatgpt-auto-continue watch --message "Continue" --five-hour-only
 ```
 
 ### 测试、排查与卸载
